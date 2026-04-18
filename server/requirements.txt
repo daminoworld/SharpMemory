@@ -1,0 +1,17 @@
+# FastAPI server dependencies
+fastapi[standard]==0.115.0
+uvicorn[standard]==0.32.0
+python-multipart==0.0.12
+
+# ML-Sharp dependencies (adjusted versions for compatibility)
+click==8.1.7
+imageio[ffmpeg]>=2.35.0  # 버전 제약 완화
+matplotlib>=3.9.0
+pillow>=11.0.0
+pillow-heif>=0.18.0
+plyfile==1.1.2
+scipy>=1.14.0
+timm>=1.0.0
+torch>=2.5.0
+torchvision>=0.20.0
+numpy>=2.1.0,<3.0
