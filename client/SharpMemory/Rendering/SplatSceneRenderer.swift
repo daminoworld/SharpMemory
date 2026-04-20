@@ -6,6 +6,8 @@
 //
 
 import CompositorServices
+import _CompositorServices_SwiftUI
+import SwiftUI
 import Metal
 import MetalSplatter
 import SplatIO
@@ -36,20 +38,12 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
 
     let arSession: ARKitSession
     let worldTracking: WorldTrackingProvider
-    let handTracking: HandTrackingProvider?
 
     private let modelState: ModelState
     private let gestureState = GestureState()
-    
-    // Pinch detection thresholds
-    private let pinchThreshold: Float = 0.035 // 3.5cm between thumb and index = pinching (more reliable)
-    
-    // Track if we've had at least one successful render
-    // Before first success: always present (to show loading)
-    // After first success: only present when render succeeds (to prevent flickering)
-    private var hasRenderedSuccessfully = false
-    
 
+    // Track active pinch events by input ID
+    private var activePinches: [SpatialEventCollection.Event.ID: SIMD3<Float>] = [:]
 
     // Performance monitoring
     private var lastFrameTime: CFTimeInterval = 0
@@ -63,14 +57,89 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
         self.modelState = modelState
 
         worldTracking = WorldTrackingProvider()
-        // Only initialize hand tracking if supported on this device
-        handTracking = HandTrackingProvider.isSupported ? HandTrackingProvider() : nil
         arSession = ARKitSession()
+    }
+
+    // MARK: - Spatial Event Handling (replaces HandTrackingProvider)
+
+    @MainActor
+    private func setupSpatialEvents() {
+        layerRenderer.onSpatialEvent = { [weak self] events in
+            guard let self else { return }
+            self.handleSpatialEvents(events)
+        }
+    }
+
+    private func handleSpatialEvents(_ events: SpatialEventCollection) {
+        for event in events {
+            switch event.phase {
+            case .active:
+                // Get pinch position from input device pose
+                if let pose = event.inputDevicePose {
+                    let position = SIMD3<Float>(
+                        Float(pose.pose3D.position.x),
+                        Float(pose.pose3D.position.y),
+                        Float(pose.pose3D.position.z)
+                    )
+                    activePinches[event.id] = position
+                }
+
+            case .ended, .cancelled:
+                activePinches.removeValue(forKey: event.id)
+                // Reset gesture tracking when all pinches end
+                if activePinches.isEmpty {
+                    gestureState.isPinching = false
+                    gestureState.lastPinchDistance = 0
+                    gestureState.lastPinchPosition = nil
+                }
+
+            default:
+                break
+            }
+        }
+
+        // Process gestures based on active pinch count
+        let positions = Array(activePinches.values)
+
+        if positions.count >= 2 {
+            // Two-hand pinch: scale
+            let distance = simd_distance(positions[0], positions[1])
+
+            if gestureState.lastPinchDistance > 0 {
+                let scaleFactor = distance / gestureState.lastPinchDistance
+                gestureState.applyScale(factor: scaleFactor)
+            }
+            gestureState.lastPinchDistance = distance
+            gestureState.isPinching = true
+            gestureState.lastPinchPosition = nil
+
+        } else if positions.count == 1 {
+            // Single-hand pinch: rotation
+            let position = positions[0]
+
+            if let lastPos = gestureState.lastPinchPosition {
+                let delta = position - lastPos
+                // Horizontal movement -> Y-axis rotation
+                let rotationAngle = delta.x * 5.0
+                gestureState.applyRotation(deltaX: rotationAngle)
+            }
+            gestureState.lastPinchPosition = position
+            gestureState.isPinching = true
+            gestureState.lastPinchDistance = 0
+
+        } else {
+            gestureState.isPinching = false
+            gestureState.lastPinchDistance = 0
+            gestureState.lastPinchPosition = nil
+        }
     }
 
     /// Static entry point for starting the renderer
     static func startRendering(_ layerRenderer: LayerRenderer, modelState: ModelState) {
         let renderer = SplatSceneRenderer(layerRenderer, modelState: modelState)
+        Task { @MainActor in
+            renderer.setupSpatialEvents()
+        }
         Task {
             do {
                 try await renderer.load()
@@ -85,25 +154,22 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
         Self.log.info("Loading PLY file: \(self.modelState.plyFileURL.path)")
 
         // Initialize SplatRenderer
-        // highQualityDepth: false reduces GPU load ~5% (scier recommendation, Issue #54)
         let splat = try SplatRenderer(
             device: device,
             colorFormat: layerRenderer.configuration.colorFormat,
             depthFormat: layerRenderer.configuration.depthFormat,
             sampleCount: 1,
             maxViewCount: layerRenderer.properties.viewCount,
-            maxSimultaneousRenders: 3,
-            highQualityDepth: false
+            maxSimultaneousRenders: 3
         )
 
         // Load PLY via SplatIO and create a chunk with pre-sized GPU buffers.
-        // This avoids repeated Metal buffer reallocations during load.
         let points = try await AutodetectSceneReader(modelState.plyFileURL).readAll()
         let chunk = try SplatChunk(device: device, from: points)
         await splat.addChunk(chunk)
 
         self.splatRenderer = splat
-        
+
         // Log sort times for performance monitoring
         splat.onSortComplete = { (duration: TimeInterval) in
             let ms = duration * 1000
@@ -113,47 +179,33 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
                 Self.log.info("✅ Sort completed in \(String(format: "%.1f", ms))ms")
             }
         }
-        
+
         Self.log.info("PLY file loaded successfully. Splat count: \(splat.splatCount)")
     }
 
     func startRenderLoop() {
         Task(executorPreference: RendererTaskExecutor.shared) {
-            // Start ARSession with available providers
+            // Start ARSession with world tracking only (no HandTrackingProvider)
             do {
-                if let handTracking = self.handTracking {
-                    try await self.arSession.run([self.worldTracking, handTracking])
-                    Self.log.info("ARSession started with world and hand tracking")
-                } else {
-                    try await self.arSession.run([self.worldTracking])
-                    Self.log.info("ARSession started with world tracking only (hand tracking not supㅁported)")
-                }
+                try await self.arSession.run([self.worldTracking])
+                Self.log.info("ARSession started with world tracking only")
             } catch {
                 Self.log.error("Failed to initialize ARSession: \(error.localizedDescription)")
-                // Try world tracking only as fallback
-                do {
-                    try await self.arSession.run([self.worldTracking])
-                    Self.log.warning("ARSession started with world tracking only (fallback)")
-                } catch {
-                    Self.log.error("Failed to initialize ARSession completely: \(error.localizedDescription)")
-                    // Continue anyway - rendering might still work without tracking
-                }
             }
 
             // Wait for world tracking to be fully running before starting render loop
-            // This prevents "device_anchor can only be queried when provider is running" errors
             var waitAttempts = 0
             while self.worldTracking.state != .running && waitAttempts < 50 {
                 try? await Task.sleep(nanoseconds: 20_000_000)  // 20ms per attempt, max 1 second
                 waitAttempts += 1
             }
-            
+
             if self.worldTracking.state == .running {
                 Self.log.info("World tracking confirmed running, starting render loop")
             } else {
                 Self.log.warning("World tracking not running after wait, starting render loop anyway")
             }
-            
+
             self.renderLoop()
         }
     }
@@ -166,8 +218,8 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
                     return
                 } else if layerRenderer.state == .paused {
                     layerRenderer.waitUntilRunning()
+                    return
                 } else {
-                    updateGestures()
                     renderFrame()
                 }
             }
@@ -175,86 +227,6 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
                 return
             }
         }
-    }
-    
-    // MARK: - Gesture Detection
-    
-    private func updateGestures() {
-        // Skip if hand tracking is not available or not running
-        guard let handTracking = handTracking, handTracking.state == .running else { return }
-        
-        // Get latest hand anchors
-        let leftHand = handTracking.latestAnchors.leftHand
-        let rightHand = handTracking.latestAnchors.rightHand
-        
-        // Get pinch info for each hand
-        let leftPinch = getPinchInfo(hand: leftHand)
-        let rightPinch = getPinchInfo(hand: rightHand)
-        
-        // Two-hand pinch for scaling
-        if let leftPos = leftPinch?.position, let rightPos = rightPinch?.position,
-           leftPinch?.isPinching == true, rightPinch?.isPinching == true {
-            let currentDistance = simd_distance(leftPos, rightPos)
-            
-            if gestureState.lastPinchDistance > 0 {
-                let scaleFactor = currentDistance / gestureState.lastPinchDistance
-                gestureState.applyScale(factor: scaleFactor)
-            }
-            gestureState.lastPinchDistance = currentDistance
-            gestureState.isPinching = true
-            gestureState.lastPinchPosition = nil // Clear single-hand tracking
-        }
-        // Single-hand pinch for rotation (Y-axis only)
-        // Prioritize the hand that is actually pinching
-        else if let activePinch = [leftPinch, rightPinch].compactMap({ $0 }).first(where: { $0.isPinching }) {
-            if let lastPos = gestureState.lastPinchPosition {
-                let delta = activePinch.position - lastPos
-                // Only horizontal movement (X) -> Y-axis rotation (rotate left/right)
-                // Sensitivity: 5.0 = moderate rotation speed
-                let rotationAngle = delta.x * 5.0
-                gestureState.applyRotation(deltaX: rotationAngle)
-            }
-            gestureState.lastPinchPosition = activePinch.position
-            gestureState.isPinching = true
-            gestureState.lastPinchDistance = 0
-        }
-        // No pinch - reset tracking
-        else {
-            gestureState.isPinching = false
-            gestureState.lastPinchDistance = 0
-            gestureState.lastPinchPosition = nil
-        }
-    }
-    
-    private struct PinchInfo {
-        let isPinching: Bool
-        let position: SIMD3<Float> // Midpoint between thumb and index
-    }
-    
-    private func getPinchInfo(hand: HandAnchor?) -> PinchInfo? {
-        guard let hand = hand, hand.isTracked else { return nil }
-        
-        let skeleton = hand.handSkeleton
-        guard let thumbTip = skeleton?.joint(.thumbTip),
-              let indexTip = skeleton?.joint(.indexFingerTip),
-              thumbTip.isTracked, indexTip.isTracked else {
-            return nil
-        }
-        
-        // Get positions in world space
-        let thumbPos = hand.originFromAnchorTransform * thumbTip.anchorFromJointTransform
-        let indexPos = hand.originFromAnchorTransform * indexTip.anchorFromJointTransform
-        
-        let thumbPosition = SIMD3<Float>(thumbPos.columns.3.x, thumbPos.columns.3.y, thumbPos.columns.3.z)
-        let indexPosition = SIMD3<Float>(indexPos.columns.3.x, indexPos.columns.3.y, indexPos.columns.3.z)
-        
-        let distance = simd_distance(thumbPosition, indexPosition)
-        let midpoint = (thumbPosition + indexPosition) / 2
-        
-        return PinchInfo(
-            isPinching: distance < pinchThreshold,
-            position: midpoint
-        )
     }
 
     private func renderFrame() {
@@ -273,7 +245,6 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
 
         _ = inFlightSemaphore.wait(timeout: .distantFuture)
 
-        // Match upstream: startSubmission immediately after semaphore, before anchor query
         frame.startSubmission()
 
         // Use first drawable for timing/anchor calculations
@@ -281,7 +252,6 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
         let time = LayerRenderer.Clock.Instant.epoch
             .duration(to: primaryDrawable.frameTiming.presentationTime).timeInterval
 
-        // Match upstream: query anchor directly, let it be nil if unavailable
         let deviceAnchor = worldTracking.queryDeviceAnchor(atTimestamp: time)
 
         let renderStartTime = CACurrentMediaTime()
@@ -295,7 +265,6 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
 
             drawable.deviceAnchor = deviceAnchor
 
-            // Match upstream: signal semaphore on last drawable only
             if index == drawables.count - 1 {
                 let semaphore = inFlightSemaphore
                 commandBuffer.addCompletedHandler { _ in
@@ -325,7 +294,6 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
                 anyDidRender = true
             }
 
-            // Match upstream: only present when render succeeded
             if didRender {
                 drawable.encodePresent(commandBuffer: commandBuffer)
             }
@@ -356,8 +324,6 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
 
         if !anyDidRender {
             Self.log.warning("❌ Frame SKIPPED: \(String(format: "%.1f", renderTime))ms")
-        } else {
-            hasRenderedSuccessfully = true
         }
 
         frame.endSubmission()
@@ -366,10 +332,10 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
     private func viewportDescriptors(drawable: LayerRenderer.Drawable, deviceAnchor: DeviceAnchor?) -> [SplatRenderer.ViewportDescriptor] {
         // Base rotation to orient model correctly (face towards camera)
         let commonUpCalibration = matrix4x4_rotation(radians: .pi, axis: SIMD3<Float>(0, 0, 1))
-        
+
         // Get gesture-controlled transform (includes translation at Z=-1.5, rotation, scale)
         let gestureTransform = gestureState.modelTransform
-        
+
         let simdDeviceAnchor = deviceAnchor?.originFromAnchorTransform ?? matrix_identity_float4x4
 
         return drawable.views.enumerated().map { (index, view) in
@@ -380,9 +346,6 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
                 y: Int(view.textureMap.viewport.height)
             )
 
-            // Calculate final view matrix matching upstream SampleApp exactly.
-            // upstream: viewMatrix = userViewpointMatrix * translationMatrix * rotationMatrix * commonUpCalibration
-            // us:       viewMatrix = userViewpointMatrix * gestureTransform * commonUpCalibration
             let viewMatrix = userViewpointMatrix * gestureTransform * commonUpCalibration
 
             return SplatRenderer.ViewportDescriptor(
