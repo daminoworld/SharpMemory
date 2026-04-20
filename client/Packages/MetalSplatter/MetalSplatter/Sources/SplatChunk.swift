@@ -51,10 +51,15 @@ public struct SplatChunk: @unchecked Sendable {
     /// - Parameters:
     ///   - device: Metal device for buffer allocation
     ///   - points: Array of scene points with SH data
+    ///   - maxSHDegree: Maximum SH degree to use. Data above this level is discarded.
+    ///     Lowering SH reduces GPU vertex shader cost and memory bandwidth.
+    ///     SH1 keeps broad view-dependent color; SH0 is fully view-independent.
     public init(device: MTLDevice,
-                from points: [SplatPoint]) throws {
-        // Determine the SH degree from the data
-        let shDegree = points.first?.color.shDegree ?? .sh0
+                from points: [SplatPoint],
+                maxSHDegree: SHDegree = .sh3) throws {
+        // Determine the SH degree from the data, capped by maxSHDegree
+        let detectedDegree = points.first?.color.shDegree ?? .sh0
+        let shDegree = min(detectedDegree, maxSHDegree)
 
         // Create splat buffer - always stores raw SH0 coefficients
         let splatBuffer = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: points.count)
@@ -71,12 +76,13 @@ public struct SplatChunk: @unchecked Sendable {
             let shBuffer = try MetalBuffer<Float16>(device: device, capacity: totalCoeffs)
             shBuffer.count = totalCoeffs
 
-            // Copy SH coefficients to buffer
+            // Copy SH coefficients to buffer (only up to the target degree)
             for (i, point) in points.enumerated() {
                 let higherOrderCoeffs = point.color.higherOrderSHCoefficients
                 let offset = i * coeffsPerSplat
-                for (j, coeff) in higherOrderCoeffs.enumerated() {
-                    shBuffer.values[offset + j] = Float16(coeff)
+                let copyCount = min(coeffsPerSplat, higherOrderCoeffs.count)
+                for j in 0..<copyCount {
+                    shBuffer.values[offset + j] = Float16(higherOrderCoeffs[j])
                 }
             }
 

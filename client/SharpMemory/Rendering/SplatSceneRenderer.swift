@@ -164,19 +164,41 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
         )
 
         // Load PLY via SplatIO and create a chunk with pre-sized GPU buffers.
-        let points = try await AutodetectSceneReader(modelState.plyFileURL).readAll()
+        var points = try await AutodetectSceneReader(modelState.plyFileURL).readAll()
+
+        // Scale-based pruning: remove the smallest splats that contribute least visually.
+        // Sort by volume (product of linear scales), remove the smallest to hit target count.
+        let maxSplatCount = 500_000
+        let beforeCount = points.count
+        if points.count > maxSplatCount {
+            // Compute volume for each splat and find the threshold
+            var volumes = points.map { point -> Float in
+                let s = point.scale.asLinearFloat
+                return s.x * s.y * s.z
+            }
+            // Find the volume threshold: we want to keep the largest maxSplatCount splats
+            volumes.sort()
+            let threshold = volumes[points.count - maxSplatCount]
+            points.removeAll { point in
+                let s = point.scale.asLinearFloat
+                return s.x * s.y * s.z < threshold
+            }
+        }
+        Self.log.info("Scale pruning: \(beforeCount) → \(points.count) (\(beforeCount - points.count) removed)")
+
         let chunk = try SplatChunk(device: device, from: points)
         await splat.addChunk(chunk)
 
         self.splatRenderer = splat
 
         // Log sort times for performance monitoring
-        splat.onSortComplete = { (duration: TimeInterval) in
+        splat.onSortComplete = { (duration: TimeInterval, visibleCount: Int, totalCount: Int) in
             let ms = duration * 1000
+            let culledPercent = totalCount > 0 ? Int(100.0 * Double(totalCount - visibleCount) / Double(totalCount)) : 0
             if ms > 50 {
-                Self.log.warning("⚠️ Sort took \(String(format: "%.1f", ms))ms (target: <50ms)")
+                Self.log.warning("⚠️ Sort took \(String(format: "%.1f", ms))ms (target: <50ms) — visible: \(visibleCount)/\(totalCount) (\(culledPercent)% culled)")
             } else {
-                Self.log.info("✅ Sort completed in \(String(format: "%.1f", ms))ms")
+                Self.log.info("✅ Sort completed in \(String(format: "%.1f", ms))ms — visible: \(visibleCount)/\(totalCount) (\(culledPercent)% culled)")
             }
         }
 
@@ -294,9 +316,9 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
                 anyDidRender = true
             }
 
-            if didRender {
-                drawable.encodePresent(commandBuffer: commandBuffer)
-            }
+            // Always present the drawable — compositor requires encodePresent
+            // on every drawable before endSubmission, even if render was skipped.
+            drawable.encodePresent(commandBuffer: commandBuffer)
 
             commandBuffer.commit()
         }

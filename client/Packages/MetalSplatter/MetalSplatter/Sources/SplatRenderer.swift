@@ -144,8 +144,8 @@ public final class SplatRenderer: @unchecked Sendable {
         get { sorter.onSortStart }
         set { sorter.onSortStart = newValue }
     }
-    /// Called when a sort completes. The TimeInterval is the duration of the sort.
-    public var onSortComplete: (@Sendable (TimeInterval) -> Void)? {
+    /// Called when a sort completes. Parameters: duration, visible splat count, total splat count.
+    public var onSortComplete: (@Sendable (TimeInterval, Int, Int) -> Void)? {
         get { sorter.onSortComplete }
         set { sorter.onSortComplete = newValue }
     }
@@ -819,9 +819,12 @@ public final class SplatRenderer: @unchecked Sendable {
         assert(allChunks.count == orderedChunkIDs.count)
         assert(allChunks.count == chunkIDToIndex.count)
 
-        // Compute camera pose for sorting
+        // Compute camera pose for sorting, with view/projection matrices for frustum culling
         let cameraPose = Self.cameraWorldPose(forViewports: viewports)
-        sorter.updateCameraPose(position: cameraPose.position, forward: cameraPose.forward)
+        let firstViewport = viewports.first
+        sorter.updateCameraPose(position: cameraPose.position, forward: cameraPose.forward,
+                                viewMatrix: firstViewport?.viewMatrix,
+                                projectionMatrix: firstViewport?.projectionMatrix)
 
         // Try to get sorted indices, optionally waiting up to sortTimeout
         var splatIndexBuffer = sorter.tryObtainSortedIndices()

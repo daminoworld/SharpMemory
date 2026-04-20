@@ -266,13 +266,188 @@ Phase 0.5에서 HandTrackingProvider를 완전히 제거하면 큰 개선이 확
 
 `sortTimeout`, `highQualityDepth`, `encodePresent`, `renderLoop return` 등 SampleApp과의 코드 차이를 모두 맞춰봤으나 흔들림 해결 안 됨.
 
-### Phase 2: GPU Radix Sort (검토 중)
+### Phase 2: Frustum Culling (완료 — 부분 효과)
 
-CPU sort (70~105ms) → GPU radix sort (~3~5ms). 다만 PR #45 논의에서 "GPU 렌더 파이프라인 자체가 병목이라 sort만 빨라져도 FPS 개선 안 됨"이라는 의견 있음.
+CPU sort 단계에서 카메라 시야(frustum) 밖의 splats를 제거하여 sort 및 GPU 렌더링 대상을 줄임.
 
-### Phase 3: Splat 수 감소 / LOD (검토 중)
+**구현 위치**: `SplatSorter.swift` — `performSort()` Phase 1에서 VP matrix를 사용한 clip-space 판정
 
-성능이 splat 수에 직접 비례. ~500K는 부드럽고 1M+ 부터 흔들림 시작. 로딩 시 splat 수를 줄이거나 LOD 적용 고려.
+**결과**:
+- 부분 시야 (50-60% culled): **90 FPS** — 잘 동작
+- 정면 시야 (0% culled): **30 FPS** — frustum culling이 도움 안 됨
+
+**발생한 이슈와 해결**:
+
+1. **frustumCullingReady 데드락**
+   - 버그: `doFrustumCull = frustumCullingReady && hasMatrices` → `frustumCullingReady`가 true가 되려면 `doFrustumCull`이 이미 true여야 함 → 영원히 활성화 불가
+   - 해결: `doFrustumCull = hasMatrices` (matrices 있으면 항상 시도)
+
+2. **초기 모델 사라짐 (99→100% culled)**
+   - 원인: World tracking 초기화 시 VP matrix가 부정확 → 거의 모든 splat이 frustum 밖으로 판정 → 43개만 visible인 상태에서 `frustumCullingReady = true` 설정됨
+   - 해결: Warmup 기간 (15회 sort) + 최소 visible 비율 5% 검증
+   ```swift
+   private var sortCountWithMatrices: Int = 0
+   private static let frustumCullingWarmupSorts = 15
+   private static let frustumCullingMinVisibleRatio: Float = 0.05
+   ```
+
+**한계**: 정면 시야에서 모든 splat이 frustum 안에 있으면 culling 효과 없음 → GPU 렌더링 시간이 병목.
+
+### Phase 3: GPU 렌더링 부하 감소 (완료 — 문제 해결 ✅)
+
+정면 시야에서 1.15M splats → GPU 33ms → 30 FPS 문제를 해결하기 위해 4단계 최적화를 계획하고 순차 테스트.
+
+**핵심 발견**: 30 FPS의 원인은 CPU sort가 아니라 **GPU vertex shader 워크로드**. Sort는 백그라운드 병렬 실행되므로 FPS에 직접 영향 없음.
+
+```
+500K splats → GPU ~11ms → 90 FPS ✅
+1.15M splats → GPU ~33ms → 30 FPS ❌
+```
+
+외부 분석 문서(compass_artifact.md)를 참고하여 최적화 전략을 수립하고, 각 단계를 개별 테스트.
+
+#### Step 1: Dynamic Render Quality = 0.6 — ❌ 효과 없음
+
+visionOS 26의 `layerRenderer.renderQuality` API를 사용하여 fragment 해상도를 60%로 낮춤.
+
+**변경 파일**:
+- `SplatConfiguration.swift`: `maxRenderQuality = .init(0.8)` (ceiling)
+- `SplatSceneRenderer.swift`: `layerRenderer.renderQuality = .init(0.6)` (runtime)
+
+**결과**: 정면 시야에서 여전히 30 FPS. **원인**: 이 워크로드는 **vertex-bound** (1.15M vertex shader 호출 + SH 평가)이지 fragment-bound가 아님. `renderQuality`는 fragment 해상도만 줄이므로 효과 없음.
+
+**처리**: 코드 유지 (해가 되지 않으므로). 향후 fragment-bound 씬에서 도움 가능.
+
+#### Step 2: SH3 → SH1 다운그레이드 — ✅ 적용
+
+PLY 로드 시 Spherical Harmonics degree를 SH3에서 SH1으로 낮춤.
+
+**변경 파일**:
+- `SplatChunk.swift`: `maxSHDegree` 파라미터 추가
+  ```swift
+  public init(device: MTLDevice, from points: [SplatPoint],
+              maxSHDegree: SHDegree = .sh3) throws {
+      let detectedDegree = points.first?.color.shDegree ?? .sh0
+      let shDegree = min(detectedDegree, maxSHDegree)
+      // ...
+  }
+  ```
+- `SplatSceneRenderer.swift`: `maxSHDegree: .sh1` 전달
+
+**효과**:
+- GPU vertex shader SH 계산 비용 감소
+- SH 계수 메모리 대역폭: 45 Float16/splat → 9 Float16/splat (5x 감소)
+- 시각적 영향: 뾰족한 specular 반사만 손실 (대부분 씬에서 invisible)
+
+#### Step 3: Opacity Pruning — ❌ 효과 없음
+
+`opacity < 0.01`인 splats를 로드 시 제거.
+
+**결과**: `1157439 → 1157439 (0 removed)` — 이 PLY 파일에는 저 opacity splat이 존재하지 않음.
+
+**처리**: 코드 제거. 다른 PLY에서는 효과 있을 수 있으나, ml-sharp 출력에서는 해당 없음.
+
+#### Step 4: Distance-based Splat Count Cap — ❌ 시각적 문제
+
+Sort 후 가장 먼 splats를 잘라서 GPU에 전달하는 splat 수를 제한.
+
+**구현**: `SplatSorter.swift` Phase 2.5 (sort 후, buffer write 전)
+```swift
+let maxGPUSplats = 500_000
+let cappedCount = min(visibleSplatCount, maxGPUSplats)
+let startOffset = visibleSplatCount - cappedCount  // 가장 먼 splats skip
+```
+
+**테스트 결과**:
+
+| Cap | FPS | 시각적 품질 |
+|-----|-----|-----------|
+| 500K | 90 | ❌ 모델 정면부 완전 사라짐 (57% 절단) |
+| 800K | 45 | ❌ 여전히 모델 일부 누락 + FPS도 미달 |
+
+**문제**: 거리 기반 cap은 "절단면"을 만듦. 3DGS에서 splats는 볼륨 전체에 분포하므로, 거리로 자르면 항상 눈에 보이는 단면이 생김. 어떤 cap 값이든 FPS와 시각적 품질 사이에 수용 가능한 균형점이 없음.
+
+**처리**: 코드 제거, 대안 접근법으로 전환.
+
+#### 최종 해결: Scale-based Pruning — ✅ 문제 해결
+
+거리 기반 런타임 cap 대신, **로드 시 가장 작은 splats를 제거**하는 scale-based pruning 적용.
+
+**원리**:
+- 각 splat의 볼륨(sx × sy × sz) 계산
+- 볼륨 기준으로 정렬하여 가장 작은 splats부터 제거
+- 절단면 없이 균일하게 밀도 감소
+- 작은 splat = 시각적 기여 최소 (미세한 디테일)
+
+**구현** (`SplatSceneRenderer.swift` `load()`):
+```swift
+let maxSplatCount = 500_000
+if points.count > maxSplatCount {
+    var volumes = points.map { point -> Float in
+        let s = point.scale.asLinearFloat
+        return s.x * s.y * s.z
+    }
+    volumes.sort()
+    let threshold = volumes[points.count - maxSplatCount]
+    points.removeAll { point in
+        let s = point.scale.asLinearFloat
+        return s.x * s.y * s.z < threshold
+    }
+}
+```
+
+**최종 결과**:
+
+| 지표 | 최적화 전 (1.15M) | 최적화 후 (500K) |
+|------|-----------------|----------------|
+| 정면 FPS | 30 | **90** |
+| 부분 시야 FPS | 90 (frustum culling) | 90 |
+| 떨림/깜빡임 | 심함 | **없음** |
+| Frames Skipped | 다수 | **0** |
+| Sort 시간 | 70-100ms | **33-37ms** |
+| 시각적 품질 | 원본 | 절단면 없이 완전한 모델 |
+| 메모리 사용 | 8.83MB (splat buffer) | 3.81MB |
+
+**간헐적 45 FPS 구간**: visionOS compositor의 frame pacing에 의한 정상 동작. GPU가 11ms 데드라인을 약간 초과하면 자동으로 다음 tier(90/2 = 45 FPS)로 내림. 렌더링 자체의 문제 아님.
+
+---
+
+## 현재 적용된 최적화 전체 목록
+
+떨림 이슈 해결 과정에서 시도한 최적화 중 최종적으로 코드에 남아있는 항목들.
+
+### 핵심 (제거 불가)
+
+| # | 최적화 | 파일 | 설명 |
+|---|--------|------|------|
+| 1 | **Scale-based Pruning** | `SplatSceneRenderer.swift` | PLY 로드 시 볼륨(sx×sy×sz) 기준 가장 작은 splats 제거하여 500K로 제한. **떨림 해결의 결정적 원인** |
+| 2 | **Frustum Culling** | `SplatSorter.swift` | CPU sort 단계에서 VP matrix로 frustum 밖 splats 제거. 부분 시야에서 50-65% culled |
+| 3 | **Frustum Culling Warmup** | `SplatSorter.swift` | 15회 sort warmup + 최소 5% visible 검증. 초기 VP matrix 부정확으로 인한 모델 사라짐 방지 |
+| 4 | **Shader Frustum Check** | `SplatProcessing.metal` | vertex shader에서 SH/covariance 계산 전 early cull |
+| 5 | **Spatial Events API** | `SplatSceneRenderer.swift` | `onSpatialEvent`로 핀치 이벤트 수신. HandTrackingProvider 완전 제거 → GPU 오버헤드 해소 |
+| 6 | **World Tracking Warmup** | `SplatSceneRenderer.swift` | world tracking `.running` 상태까지 최대 1초 대기 후 render loop 시작 |
+| 7 | **encodePresent 항상 호출** | `SplatSceneRenderer.swift` | render 성공/실패 무관하게 모든 drawable에 present. compositor 요구사항 |
+| 8 | **VP Matrix Passing** | `SplatRenderer.swift` | 첫 번째 viewport의 viewMatrix/projectionMatrix를 sorter에 전달. frustum culling 전제조건 |
+| 9 | **Foveation 활성화** | `SplatConfiguration.swift` | Vision Pro의 foveated rendering 활성화. Apple 권장 설정 |
+| 10 | **Sort Completion Logging** | `SplatSceneRenderer.swift` | sort 시간, visible/total, culled% 로깅. 성능 모니터링용 |
+
+### 시도 후 폐기한 최적화
+
+| # | 최적화 | 이유 |
+|---|--------|------|
+| 1 | Dynamic Render Quality 0.6 | vertex-bound 워크로드라 fragment 해상도 감소 효과 없음. 코드 제거 |
+| 2 | SH3 → SH1 다운그레이드 | Scale pruning만으로 90 FPS 달성. SH 다운그레이드는 시각적 품질만 낮추고 FPS 개선 미미. 코드 제거 (SplatChunk의 maxSHDegree 파라미터는 향후 활용 가능성을 위해 유지하되 기본값 SH3 사용) |
+| 3 | Opacity Pruning | ml-sharp 출력 PLY에 저 opacity splat 없음 (0 removed). 효과 없어 미적용 |
+| 4 | Distance-based Splat Count Cap | 거리 기반 런타임 cap은 절단면을 만들어 모델이 잘려 보임. Scale pruning으로 대체 |
+
+### 시도하지 않은 / 향후 최적화
+
+| 최적화 | 예상 효과 | 비고 |
+|--------|----------|------|
+| GPU Radix Sort | CPU 70ms → GPU ~1ms | CPU sort는 백그라운드 실행이라 FPS에 직접 영향 없음. 단, sort 지연으로 인한 stale 렌더 문제는 개선 가능 |
+| Compute Culling Pass | Sub-pixel + stereo frustum culling on GPU | 현재 CPU frustum culling으로도 부분 시야에서 충분 |
+| Tile-based Compute Rasterizer | 기존 raster pipeline 대체 | 대규모 구조 변경 필요 |
+| Adaptive maxSplatCount | 실시간 FPS 모니터링으로 cap 조절 | 현재 500K 고정값으로 충분 |
 
 ---
 

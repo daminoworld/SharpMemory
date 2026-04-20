@@ -163,6 +163,20 @@ FragmentIn splatVertex(Splat splat,
         return out;
     }
 
+    // Frustum cull early: before expensive SH and covariance computations
+    float4 projectedCenter = uniforms.projectionMatrix * viewPosition4;
+
+    float bounds = 1.2 * projectedCenter.w;
+    if (projectedCenter.z < 0.0 ||
+        projectedCenter.z > projectedCenter.w ||
+        projectedCenter.x < -bounds ||
+        projectedCenter.x > bounds ||
+        projectedCenter.y < -bounds ||
+        projectedCenter.y > bounds) {
+        out.position = float4(1, 1, 0, 1);
+        return out;
+    }
+
     half3 srgbColor;
     if (shDegree == SHDegree0) {
         // Fast path for SH0
@@ -181,19 +195,6 @@ FragmentIn splatVertex(Splat splat,
     float2 axis1;
     float2 axis2;
     decomposeCovariance(cov2D, axis1, axis2);
-
-    float4 projectedCenter = uniforms.projectionMatrix * viewPosition4;
-
-    float bounds = 1.2 * projectedCenter.w;
-    if (projectedCenter.z < 0.0 ||
-        projectedCenter.z > projectedCenter.w ||
-        projectedCenter.x < -bounds ||
-        projectedCenter.x > bounds ||
-        projectedCenter.y < -bounds ||
-        projectedCenter.y > bounds) {
-        out.position = float4(1, 1, 0, 1);
-        return out;
-    }
 
     const half2 relativeCoordinatesArray[] = { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } };
     half2 relativeCoordinates = relativeCoordinatesArray[relativeVertexIndex];

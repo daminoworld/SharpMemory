@@ -115,6 +115,13 @@ class SplatSorter: @unchecked Sendable {
     struct CameraPose: Equatable {
         var position: SIMD3<Float>
         var forward: SIMD3<Float>
+        // Separate matrices for frustum culling (matches shader's 2-step multiply)
+        var viewMatrix: float4x4?
+        var projectionMatrix: float4x4?
+
+        static func == (lhs: CameraPose, rhs: CameraPose) -> Bool {
+            lhs.position == rhs.position && lhs.forward == rhs.forward
+        }
     }
 
     // MARK: - State
@@ -125,12 +132,20 @@ class SplatSorter: @unchecked Sendable {
     /// Called when a sort starts.
     /// Called from a background thread.
     var onSortStart: (@Sendable () -> Void)?
-    /// Called when a sort completes. The TimeInterval is the duration of the sort.
+    /// Called when a sort completes. Parameters: duration, visible splat count, total splat count.
     /// Called from a background thread.
-    var onSortComplete: (@Sendable (TimeInterval) -> Void)?
+    var onSortComplete: (@Sendable (TimeInterval, Int, Int) -> Void)?
 
     // Temporary storage for sorting (reused across iterations, only accessed from sort task)
     private var sortTempStorage: [SplatReferenceAndDepth] = []
+    // Frustum culling validation state:
+    // - sortCountWithMatrices: counts sorts since matrices became available (warmup period)
+    // - frustumCullingReady: once true, 0-visible results are trusted (model genuinely off-screen)
+    // World tracking needs ~1s to stabilize; skip culling during warmup to avoid model disappearance.
+    private var sortCountWithMatrices: Int = 0
+    private static let frustumCullingWarmupSorts = 15  // ~15 × 72ms ≈ 1s warmup
+    private static let frustumCullingMinVisibleRatio: Float = 0.05  // 5% minimum to validate matrices
+    private var frustumCullingReady: Bool = false
 
     private struct SplatReferenceAndDepth {
         var chunkIndex: UInt16
@@ -321,9 +336,11 @@ class SplatSorter: @unchecked Sendable {
     // MARK: - Camera Pose Updates
 
     /// Updates the camera pose, triggering a new sort if needed.
-    func updateCameraPose(position: SIMD3<Float>, forward: SIMD3<Float>) {
+    func updateCameraPose(position: SIMD3<Float>, forward: SIMD3<Float>,
+                          viewMatrix: float4x4? = nil, projectionMatrix: float4x4? = nil) {
         state.withLock { state in
-            state.cameraPose = CameraPose(position: position, forward: forward)
+            state.cameraPose = CameraPose(position: position, forward: forward,
+                                          viewMatrix: viewMatrix, projectionMatrix: projectionMatrix)
             state.needsSort = true
         }
         ensureSortLoopRunning()
@@ -595,12 +612,40 @@ class SplatSorter: @unchecked Sendable {
             sortTempStorage = Array(repeating: SplatReferenceAndDepth(chunkIndex: 0, splatIndex: 0, depth: 0), count: totalSplatCount)
         }
 
-        // Compute depth for each splat across all chunks
+        // Frustum culling using separate view + projection matrices (matching the shader's
+        // 2-step multiplication: viewMatrix * position, then projectionMatrix * viewPos).
+        // Margin is wide (2.0) for stereo, sort latency, and Gaussian splat extent.
+        //
+        // World tracking needs time to stabilize. During warmup (first ~15 sorts with matrices),
+        // skip culling entirely to avoid model disappearance from invalid VP matrices.
+        // After warmup, cull but require ≥5% visible to validate matrices before trusting 0-visible.
+        let hasMatrices = cameraPose.viewMatrix != nil && cameraPose.projectionMatrix != nil
+        if hasMatrices {
+            sortCountWithMatrices += 1
+        }
+        let doFrustumCull = hasMatrices && sortCountWithMatrices > Self.frustumCullingWarmupSorts
+        let viewMat = cameraPose.viewMatrix ?? .init(diagonal: .one)
+        let projMat = cameraPose.projectionMatrix ?? .init(diagonal: .one)
+        let margin: Float = 2.0
         var tempIndex = 0
         if SplatRenderer.Constants.sortByDistance {
             for chunk in chunks {
                 for i in 0..<chunk.buffer.count {
                     let position = chunk.buffer.values[i].position.simd
+
+                    if doFrustumCull {
+                        // Two-step multiply matching the Metal shader exactly
+                        let viewPos = viewMat * SIMD4<Float>(position.x, position.y, position.z, 1)
+                        let clipPos = projMat * viewPos
+                        let w = clipPos.w
+                        if w <= 0 ||
+                           clipPos.z < 0 || clipPos.z > w ||
+                           clipPos.x < -margin * w || clipPos.x > margin * w ||
+                           clipPos.y < -margin * w || clipPos.y > margin * w {
+                            continue
+                        }
+                    }
+
                     sortTempStorage[tempIndex].chunkIndex = chunk.chunkIndex
                     sortTempStorage[tempIndex].splatIndex = UInt32(i)
                     sortTempStorage[tempIndex].depth = (position - cameraPose.position).lengthSquared
@@ -611,11 +656,63 @@ class SplatSorter: @unchecked Sendable {
             for chunk in chunks {
                 for i in 0..<chunk.buffer.count {
                     let position = chunk.buffer.values[i].position.simd
+
+                    if doFrustumCull {
+                        let viewPos = viewMat * SIMD4<Float>(position.x, position.y, position.z, 1)
+                        let clipPos = projMat * viewPos
+                        let w = clipPos.w
+                        if w <= 0 ||
+                           clipPos.z < 0 || clipPos.z > w ||
+                           clipPos.x < -margin * w || clipPos.x > margin * w ||
+                           clipPos.y < -margin * w || clipPos.y > margin * w {
+                            continue
+                        }
+                    }
+
                     sortTempStorage[tempIndex].chunkIndex = chunk.chunkIndex
                     sortTempStorage[tempIndex].splatIndex = UInt32(i)
                     sortTempStorage[tempIndex].depth = dot(position, cameraPose.forward)
                     tempIndex += 1
                 }
+            }
+        }
+        var visibleSplatCount = tempIndex
+
+        // Safety fallback: if frustum culling removed ALL splats but we have data,
+        // and we haven't yet validated that the matrices produce correct results,
+        // the matrices are likely invalid (e.g., world tracking not yet stable).
+        // Redo without culling to avoid producing an empty buffer.
+        if visibleSplatCount == 0 && totalSplatCount > 0 && doFrustumCull && !frustumCullingReady {
+            tempIndex = 0
+            if SplatRenderer.Constants.sortByDistance {
+                for chunk in chunks {
+                    for i in 0..<chunk.buffer.count {
+                        let position = chunk.buffer.values[i].position.simd
+                        sortTempStorage[tempIndex].chunkIndex = chunk.chunkIndex
+                        sortTempStorage[tempIndex].splatIndex = UInt32(i)
+                        sortTempStorage[tempIndex].depth = (position - cameraPose.position).lengthSquared
+                        tempIndex += 1
+                    }
+                }
+            } else {
+                for chunk in chunks {
+                    for i in 0..<chunk.buffer.count {
+                        let position = chunk.buffer.values[i].position.simd
+                        sortTempStorage[tempIndex].chunkIndex = chunk.chunkIndex
+                        sortTempStorage[tempIndex].splatIndex = UInt32(i)
+                        sortTempStorage[tempIndex].depth = dot(position, cameraPose.forward)
+                        tempIndex += 1
+                    }
+                }
+            }
+            visibleSplatCount = tempIndex
+        } else if visibleSplatCount > 0 && doFrustumCull && !frustumCullingReady {
+            // Only validate matrices when a meaningful portion of splats are visible.
+            // During world tracking convergence, a handful of splats may briefly appear
+            // as the model "drifts through" the frustum — this is not a reliable signal.
+            let visibleRatio = Float(visibleSplatCount) / Float(max(totalSplatCount, 1))
+            if visibleRatio >= Self.frustumCullingMinVisibleRatio {
+                frustumCullingReady = true
             }
         }
 
@@ -624,14 +721,14 @@ class SplatSorter: @unchecked Sendable {
             state.isReadingChunks = false
         }
 
-        // Phase 2: Sort by depth (back to front, so larger depth first)
-        sortTempStorage.sort { $0.depth > $1.depth }
+        // Phase 2: Sort visible splats by depth (back to front, so larger depth first)
+        sortTempStorage[0..<visibleSplatCount].sort { $0.depth > $1.depth }
 
-        // Phase 3: Write sorted indices to buffer
+        // Phase 3: Write sorted indices to buffer (only visible splats)
         do {
-            try targetBuffer.ensureCapacity(totalSplatCount)
-            targetBuffer.count = totalSplatCount
-            for i in 0..<totalSplatCount {
+            try targetBuffer.ensureCapacity(visibleSplatCount)
+            targetBuffer.count = visibleSplatCount
+            for i in 0..<visibleSplatCount {
                 let ref = sortTempStorage[i]
                 targetBuffer.values[i] = ChunkedSplatIndex(
                     chunkIndex: ref.chunkIndex,
@@ -668,7 +765,7 @@ class SplatSorter: @unchecked Sendable {
         // Notify completion (even if invalidated, the sort work was done)
         if !wasInvalidated {
             let duration = -startTime.timeIntervalSinceNow
-            onSortComplete?(duration)
+            onSortComplete?(duration, visibleSplatCount, totalSplatCount)
 
             // Fire one-shot sort completion handlers outside the lock
             for handler in completionHandlers {
