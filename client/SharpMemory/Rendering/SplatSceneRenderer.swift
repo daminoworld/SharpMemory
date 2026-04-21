@@ -86,11 +86,8 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
 
             case .ended, .cancelled:
                 activePinches.removeValue(forKey: event.id)
-                // Reset gesture tracking when all pinches end
-                if activePinches.isEmpty {
-                    gestureState.isPinching = false
-                    gestureState.lastPinchDistance = 0
-                    gestureState.lastPinchPosition = nil
+                if activePinches.count < 2 {
+                    gestureState.endTwoHand()
                 }
 
             default:
@@ -98,39 +95,13 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
             }
         }
 
-        // Process gestures based on active pinch count
+        // Two-hand pinch only: scale + rotation + drag
         let positions = Array(activePinches.values)
 
         if positions.count >= 2 {
-            // Two-hand pinch: scale
-            let distance = simd_distance(positions[0], positions[1])
-
-            if gestureState.lastPinchDistance > 0 {
-                let scaleFactor = distance / gestureState.lastPinchDistance
-                gestureState.applyScale(factor: scaleFactor)
-            }
-            gestureState.lastPinchDistance = distance
-            gestureState.isPinching = true
-            gestureState.lastPinchPosition = nil
-
-        } else if positions.count == 1 {
-            // Single-hand pinch: rotation
-            let position = positions[0]
-
-            if let lastPos = gestureState.lastPinchPosition {
-                let delta = position - lastPos
-                // Horizontal movement -> Y-axis rotation
-                let rotationAngle = delta.x * 5.0
-                gestureState.applyRotation(deltaX: rotationAngle)
-            }
-            gestureState.lastPinchPosition = position
-            gestureState.isPinching = true
-            gestureState.lastPinchDistance = 0
-
+            gestureState.updateTwoHand(posA: positions[0], posB: positions[1])
         } else {
-            gestureState.isPinching = false
-            gestureState.lastPinchDistance = 0
-            gestureState.lastPinchPosition = nil
+            gestureState.endTwoHand()
         }
     }
 
@@ -160,31 +131,13 @@ nonisolated final class SplatSceneRenderer: @unchecked Sendable {
             depthFormat: layerRenderer.configuration.depthFormat,
             sampleCount: 1,
             maxViewCount: layerRenderer.properties.viewCount,
-            maxSimultaneousRenders: 3
+            maxSimultaneousRenders: 3,
+            highQualityDepth: true
         )
 
         // Load PLY via SplatIO and create a chunk with pre-sized GPU buffers.
-        var points = try await AutodetectSceneReader(modelState.plyFileURL).readAll()
-
-        // Scale-based pruning: remove the smallest splats that contribute least visually.
-        // Sort by volume (product of linear scales), remove the smallest to hit target count.
-        let maxSplatCount = 500_000
-        let beforeCount = points.count
-        if points.count > maxSplatCount {
-            // Compute volume for each splat and find the threshold
-            var volumes = points.map { point -> Float in
-                let s = point.scale.asLinearFloat
-                return s.x * s.y * s.z
-            }
-            // Find the volume threshold: we want to keep the largest maxSplatCount splats
-            volumes.sort()
-            let threshold = volumes[points.count - maxSplatCount]
-            points.removeAll { point in
-                let s = point.scale.asLinearFloat
-                return s.x * s.y * s.z < threshold
-            }
-        }
-        Self.log.info("Scale pruning: \(beforeCount) → \(points.count) (\(beforeCount - points.count) removed)")
+        let points = try await AutodetectSceneReader(modelState.plyFileURL).readAll()
+        Self.log.info("Loaded \(points.count) splats (no load-time pruning; sorter caps per frame)")
 
         let chunk = try SplatChunk(device: device, from: points)
         await splat.addChunk(chunk)
