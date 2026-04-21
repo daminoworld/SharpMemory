@@ -1,5 +1,6 @@
 import Metal
 import simd
+import SortBridge
 
 import Synchronization
 
@@ -137,7 +138,16 @@ class SplatSorter: @unchecked Sendable {
     var onSortComplete: (@Sendable (TimeInterval, Int, Int) -> Void)?
 
     // Temporary storage for sorting (reused across iterations, only accessed from sort task)
-    private var sortTempStorage: [SplatReferenceAndDepth] = []
+    // Packed UInt64 keys for C++ std::sort / std::nth_element (eliminates Swift closure overhead).
+    // For importance capping: high 32 bits = sortable importance bits, low 32 bits = flat index
+    // For depth sort:         high 32 bits = sortable depth bits,      low 32 bits = flat index
+    private var sortKeysImportance: UnsafeMutableBufferPointer<UInt64>?
+    private var sortKeysDepth: UnsafeMutableBufferPointer<UInt64>?
+    private var sortKeysTemp: UnsafeMutableBufferPointer<UInt64>?  // Scratch buffer for aliasing-safe copy
+    private var sortKeyCapacity: Int = 0
+    // Parallel arrays for chunk/splat mapping (indexed by flat index)
+    private var chunkIndices: [UInt16] = []
+    private var splatIndices: [UInt32] = []
     // Frustum culling validation state:
     // - sortCountWithMatrices: counts sorts since matrices became available (warmup period)
     // - frustumCullingReady: once true, 0-visible results are trusted (model genuinely off-screen)
@@ -147,11 +157,9 @@ class SplatSorter: @unchecked Sendable {
     private static let frustumCullingMinVisibleRatio: Float = 0.05  // 5% minimum to validate matrices
     private var frustumCullingReady: Bool = false
 
-    private struct SplatReferenceAndDepth {
-        var chunkIndex: UInt16
-        var splatIndex: UInt32
-        var depth: Float
-    }
+    /// Maximum splats to render per frame. When visible splats exceed this,
+    /// the sorter keeps only the top-N by visual importance (opacity / distance²).
+    var maxRenderCount: Int = .max
 
     // MARK: - Initialization
 
@@ -593,6 +601,64 @@ class SplatSorter: @unchecked Sendable {
         }
     }
 
+    // MARK: - Packed Key Helpers
+
+    /// Converts a Float to a sortable UInt32 (ascending UInt32 ↔ ascending Float).
+    @inline(__always)
+    private static func flipFloat(_ f: Float) -> UInt32 {
+        let u = f.bitPattern
+        let mask: UInt32 = (u & 0x8000_0000 != 0) ? 0xFFFF_FFFF : 0x8000_0000
+        return u ^ mask
+    }
+
+    /// Packs (importance, flatIndex) into UInt64 for descending importance sort.
+    /// Higher importance → higher UInt64 value → ascending sort puts lowest first,
+    /// so we use nth_element to partition the *largest* values.
+    @inline(__always)
+    private static func packImportanceKey(importance: Float, flatIndex: UInt32) -> UInt64 {
+        let bits = UInt64(flipFloat(importance))
+        return (bits << 32) | UInt64(flatIndex)
+    }
+
+    /// Packs (depth, flatIndex) into UInt64 for back-to-front sort (descending depth).
+    /// We invert the sortable depth bits so ascending UInt64 sort == far-first order.
+    @inline(__always)
+    private static func packDepthKey(depth: Float, flatIndex: UInt32) -> UInt64 {
+        let bits = UInt64(~flipFloat(depth))
+        return (bits << 32) | UInt64(flatIndex)
+    }
+
+    /// Extracts the flat index from a packed key.
+    @inline(__always)
+    private static func unpackFlatIndex(_ key: UInt64) -> UInt32 {
+        UInt32(truncatingIfNeeded: key)
+    }
+
+    /// Ensures the packed key buffers can hold at least `capacity` elements.
+    private func ensureSortKeyCapacity(_ capacity: Int) {
+        guard capacity > sortKeyCapacity else { return }
+        // Free old buffers
+        sortKeysImportance?.baseAddress?.deallocate()
+        sortKeysDepth?.baseAddress?.deallocate()
+        sortKeysTemp?.baseAddress?.deallocate()
+
+        let ptrI = UnsafeMutablePointer<UInt64>.allocate(capacity: capacity)
+        let ptrD = UnsafeMutablePointer<UInt64>.allocate(capacity: capacity)
+        let ptrT = UnsafeMutablePointer<UInt64>.allocate(capacity: capacity)
+        sortKeysImportance = UnsafeMutableBufferPointer(start: ptrI, count: capacity)
+        sortKeysDepth = UnsafeMutableBufferPointer(start: ptrD, count: capacity)
+        sortKeysTemp = UnsafeMutableBufferPointer(start: ptrT, count: capacity)
+        sortKeyCapacity = capacity
+    }
+
+    deinit {
+        sortKeysImportance?.baseAddress?.deallocate()
+        sortKeysDepth?.baseAddress?.deallocate()
+        sortKeysTemp?.baseAddress?.deallocate()
+    }
+
+    // MARK: - Sort Implementation
+
     private func performSort(
         chunks: [ChunkReference],
         cameraPose: CameraPose,
@@ -606,19 +672,19 @@ class SplatSorter: @unchecked Sendable {
         let totalSplatCount = chunks.reduce(0) { $0 + $1.buffer.count }
         let targetBuffer = state.withLock { $0.indexBuffers[targetBufferIndex].buffer }
 
-        // Phase 1: Read splat positions from all chunks and compute depths
-        // Ensure temp storage is sized correctly
-        if sortTempStorage.count != totalSplatCount {
-            sortTempStorage = Array(repeating: SplatReferenceAndDepth(chunkIndex: 0, splatIndex: 0, depth: 0), count: totalSplatCount)
+        // Ensure packed key buffers and mapping arrays are large enough
+        ensureSortKeyCapacity(totalSplatCount)
+        if chunkIndices.count != totalSplatCount {
+            chunkIndices = Array(repeating: 0, count: totalSplatCount)
+            splatIndices = Array(repeating: 0, count: totalSplatCount)
         }
 
-        // Frustum culling using separate view + projection matrices (matching the shader's
-        // 2-step multiplication: viewMatrix * position, then projectionMatrix * viewPos).
-        // Margin is wide (2.0) for stereo, sort latency, and Gaussian splat extent.
-        //
-        // World tracking needs time to stabilize. During warmup (first ~15 sorts with matrices),
-        // skip culling entirely to avoid model disappearance from invalid VP matrices.
-        // After warmup, cull but require ≥5% visible to validate matrices before trusting 0-visible.
+        guard let importanceKeys = sortKeysImportance?.baseAddress,
+              let depthKeys = sortKeysDepth?.baseAddress,
+              sortKeysTemp != nil else { return }
+
+        // Phase 1: Read splat positions from all chunks, compute depth + importance,
+        // pack into UInt64 keys for C++ sort.
         let hasMatrices = cameraPose.viewMatrix != nil && cameraPose.projectionMatrix != nil
         if hasMatrices {
             sortCountWithMatrices += 1
@@ -627,90 +693,65 @@ class SplatSorter: @unchecked Sendable {
         let viewMat = cameraPose.viewMatrix ?? .init(diagonal: .one)
         let projMat = cameraPose.projectionMatrix ?? .init(diagonal: .one)
         let margin: Float = 2.0
-        var tempIndex = 0
-        if SplatRenderer.Constants.sortByDistance {
-            for chunk in chunks {
-                for i in 0..<chunk.buffer.count {
-                    let position = chunk.buffer.values[i].position.simd
+        let sortByDistance = SplatRenderer.Constants.sortByDistance
 
-                    if doFrustumCull {
-                        // Two-step multiply matching the Metal shader exactly
-                        let viewPos = viewMat * SIMD4<Float>(position.x, position.y, position.z, 1)
-                        let clipPos = projMat * viewPos
-                        let w = clipPos.w
-                        if w <= 0 ||
-                           clipPos.z < 0 || clipPos.z > w ||
-                           clipPos.x < -margin * w || clipPos.x > margin * w ||
-                           clipPos.y < -margin * w || clipPos.y > margin * w {
-                            continue
-                        }
+        var visibleCount = 0
+
+        for chunk in chunks {
+            for i in 0..<chunk.buffer.count {
+                let splat = chunk.buffer.values[i]
+                let position = splat.position.simd
+
+                if doFrustumCull {
+                    let viewPos = viewMat * SIMD4<Float>(position.x, position.y, position.z, 1)
+                    let clipPos = projMat * viewPos
+                    let w = clipPos.w
+                    if w <= 0 ||
+                       clipPos.z < 0 || clipPos.z > w ||
+                       clipPos.x < -margin * w || clipPos.x > margin * w ||
+                       clipPos.y < -margin * w || clipPos.y > margin * w {
+                        continue
                     }
-
-                    sortTempStorage[tempIndex].chunkIndex = chunk.chunkIndex
-                    sortTempStorage[tempIndex].splatIndex = UInt32(i)
-                    sortTempStorage[tempIndex].depth = (position - cameraPose.position).lengthSquared
-                    tempIndex += 1
                 }
-            }
-        } else {
-            for chunk in chunks {
-                for i in 0..<chunk.buffer.count {
-                    let position = chunk.buffer.values[i].position.simd
 
-                    if doFrustumCull {
-                        let viewPos = viewMat * SIMD4<Float>(position.x, position.y, position.z, 1)
-                        let clipPos = projMat * viewPos
-                        let w = clipPos.w
-                        if w <= 0 ||
-                           clipPos.z < 0 || clipPos.z > w ||
-                           clipPos.x < -margin * w || clipPos.x > margin * w ||
-                           clipPos.y < -margin * w || clipPos.y > margin * w {
-                            continue
-                        }
-                    }
+                let distSq = (position - cameraPose.position).lengthSquared
+                let depth = sortByDistance ? distSq : dot(position, cameraPose.forward)
+                let importance = Float(splat.colorSH0.a) / max(distSq, 0.01)
 
-                    sortTempStorage[tempIndex].chunkIndex = chunk.chunkIndex
-                    sortTempStorage[tempIndex].splatIndex = UInt32(i)
-                    sortTempStorage[tempIndex].depth = dot(position, cameraPose.forward)
-                    tempIndex += 1
-                }
+                // Store mapping for later index buffer write
+                chunkIndices[visibleCount] = chunk.chunkIndex
+                splatIndices[visibleCount] = UInt32(i)
+
+                // Pack importance key (for nth_element partitioning)
+                importanceKeys[visibleCount] = Self.packImportanceKey(importance: importance, flatIndex: UInt32(visibleCount))
+                // Pack depth key (for back-to-front sort)
+                depthKeys[visibleCount] = Self.packDepthKey(depth: depth, flatIndex: UInt32(visibleCount))
+
+                visibleCount += 1
             }
         }
-        var visibleSplatCount = tempIndex
 
         // Safety fallback: if frustum culling removed ALL splats but we have data,
-        // and we haven't yet validated that the matrices produce correct results,
-        // the matrices are likely invalid (e.g., world tracking not yet stable).
-        // Redo without culling to avoid producing an empty buffer.
-        if visibleSplatCount == 0 && totalSplatCount > 0 && doFrustumCull && !frustumCullingReady {
-            tempIndex = 0
-            if SplatRenderer.Constants.sortByDistance {
-                for chunk in chunks {
-                    for i in 0..<chunk.buffer.count {
-                        let position = chunk.buffer.values[i].position.simd
-                        sortTempStorage[tempIndex].chunkIndex = chunk.chunkIndex
-                        sortTempStorage[tempIndex].splatIndex = UInt32(i)
-                        sortTempStorage[tempIndex].depth = (position - cameraPose.position).lengthSquared
-                        tempIndex += 1
-                    }
-                }
-            } else {
-                for chunk in chunks {
-                    for i in 0..<chunk.buffer.count {
-                        let position = chunk.buffer.values[i].position.simd
-                        sortTempStorage[tempIndex].chunkIndex = chunk.chunkIndex
-                        sortTempStorage[tempIndex].splatIndex = UInt32(i)
-                        sortTempStorage[tempIndex].depth = dot(position, cameraPose.forward)
-                        tempIndex += 1
-                    }
+        // the matrices are likely invalid. Redo without culling.
+        if visibleCount == 0 && totalSplatCount > 0 && doFrustumCull && !frustumCullingReady {
+            visibleCount = 0
+            for chunk in chunks {
+                for i in 0..<chunk.buffer.count {
+                    let splat = chunk.buffer.values[i]
+                    let position = splat.position.simd
+                    let distSq = (position - cameraPose.position).lengthSquared
+                    let depth = sortByDistance ? distSq : dot(position, cameraPose.forward)
+                    let importance = Float(splat.colorSH0.a) / max(distSq, 0.01)
+
+                    chunkIndices[visibleCount] = chunk.chunkIndex
+                    splatIndices[visibleCount] = UInt32(i)
+                    importanceKeys[visibleCount] = Self.packImportanceKey(importance: importance, flatIndex: UInt32(visibleCount))
+                    depthKeys[visibleCount] = Self.packDepthKey(depth: depth, flatIndex: UInt32(visibleCount))
+                    visibleCount += 1
                 }
             }
-            visibleSplatCount = tempIndex
-        } else if visibleSplatCount > 0 && doFrustumCull && !frustumCullingReady {
-            // Only validate matrices when a meaningful portion of splats are visible.
-            // During world tracking convergence, a handful of splats may briefly appear
-            // as the model "drifts through" the frustum — this is not a reliable signal.
-            let visibleRatio = Float(visibleSplatCount) / Float(max(totalSplatCount, 1))
+        } else if visibleCount > 0 && doFrustumCull && !frustumCullingReady {
+            let visibleRatio = Float(visibleCount) / Float(max(totalSplatCount, 1))
             if visibleRatio >= Self.frustumCullingMinVisibleRatio {
                 frustumCullingReady = true
             }
@@ -721,22 +762,46 @@ class SplatSorter: @unchecked Sendable {
             state.isReadingChunks = false
         }
 
-        // Phase 2: Sort visible splats by depth (back to front, so larger depth first)
-        sortTempStorage[0..<visibleSplatCount].sort { $0.depth > $1.depth }
+        // Phase 1.5: Importance capping using C++ nth_element — O(n) partition.
+        // Selects top maxRenderCount by importance without full sort.
+        var renderCount = visibleCount
+        if visibleCount > maxRenderCount {
+            // nth_element partitions so that keys[k] is what would be at position k in sorted order.
+            // We want the LARGEST importance values. Since packImportanceKey puts higher importance
+            // at higher UInt64 values, ascending nth_element at position (n - maxRenderCount)
+            // puts the top maxRenderCount values at indices [n-maxRenderCount ..< n].
+            let pivotIndex = visibleCount - maxRenderCount
+            sb_nth_element_u64(importanceKeys, visibleCount, pivotIndex)
+            // The top maxRenderCount are now in importanceKeys[pivotIndex..<visibleCount].
+            renderCount = maxRenderCount
 
-        // Phase 3: Write sorted indices to buffer (only visible splats)
+            // Gather depth keys for selected splats into temp buffer to avoid aliasing
+            // (depthKeys[i] and depthKeys[flatIdx] may overlap).
+            let tempKeys = sortKeysTemp!.baseAddress!
+            for i in 0..<renderCount {
+                let flatIdx = Self.unpackFlatIndex(importanceKeys[pivotIndex + i])
+                tempKeys[i] = depthKeys[Int(flatIdx)]
+            }
+            // Copy back to depthKeys for Phase 2 sort
+            depthKeys.update(from: tempKeys, count: renderCount)
+        }
+
+        // Phase 2: Sort selected splats by depth using C++ std::sort — O(k log k).
+        // Ascending UInt64 sort with inverted depth bits == back-to-front (far first).
+        sb_sort_u64(depthKeys, renderCount)
+
+        // Phase 3: Write sorted indices to buffer
         do {
-            try targetBuffer.ensureCapacity(visibleSplatCount)
-            targetBuffer.count = visibleSplatCount
-            for i in 0..<visibleSplatCount {
-                let ref = sortTempStorage[i]
+            try targetBuffer.ensureCapacity(renderCount)
+            targetBuffer.count = renderCount
+            for i in 0..<renderCount {
+                let flatIdx = Int(Self.unpackFlatIndex(depthKeys[i]))
                 targetBuffer.values[i] = ChunkedSplatIndex(
-                    chunkIndex: ref.chunkIndex,
-                    splatIndex: ref.splatIndex
+                    chunkIndex: chunkIndices[flatIdx],
+                    splatIndex: splatIndices[flatIdx]
                 )
             }
         } catch {
-            // Buffer allocation failed, abort this sort
             state.withLock { state in
                 state.sortingBufferIndex = nil
             }
@@ -747,8 +812,6 @@ class SplatSorter: @unchecked Sendable {
         let (wasInvalidated, completionHandlers) = state.withLock { state -> (Bool, [@Sendable () -> Void]) in
             state.sortingBufferIndex = nil
 
-            // If invalidation was requested during sort, or chunks changed since we started,
-            // don't mark as valid — a patched buffer may already exist
             if state.pendingInvalidation || state.chunkGeneration != chunkGeneration {
                 return (true, [])
             }
@@ -756,18 +819,15 @@ class SplatSorter: @unchecked Sendable {
             state.indexBuffers[targetBufferIndex].isValid = true
             state.mostRecentValidBufferIndex = targetBufferIndex
 
-            // Drain pending sort completion handlers on successful sort
             let handlers = state.pendingSortCompletionHandlers
             state.pendingSortCompletionHandlers.removeAll()
             return (false, handlers)
         }
 
-        // Notify completion (even if invalidated, the sort work was done)
         if !wasInvalidated {
             let duration = -startTime.timeIntervalSinceNow
-            onSortComplete?(duration, visibleSplatCount, totalSplatCount)
+            onSortComplete?(duration, renderCount, totalSplatCount)
 
-            // Fire one-shot sort completion handlers outside the lock
             for handler in completionHandlers {
                 handler()
             }

@@ -37,6 +37,15 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "SortBridge",
+            path: "SortBridge",
+            sources: [ "src" ],
+            publicHeadersPath: "include",
+            cxxSettings: [
+                .unsafeFlags(["-O3", "-ffast-math"])
+            ]
+        ),
+        .target(
             name: "PLYIO",
             path: "PLYIO",
             sources: [ "Sources" ]
@@ -66,7 +75,7 @@ let package = Package(
         ),
         .target(
             name: "MetalSplatter",
-            dependencies: [ "PLYIO", "SplatIO" ],
+            dependencies: [ "PLYIO", "SplatIO", "SortBridge" ],
             path: "MetalSplatter",
             sources: [ "Sources" ],
             resources: [ .process("Resources") ]

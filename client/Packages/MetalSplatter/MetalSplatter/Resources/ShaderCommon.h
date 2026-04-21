@@ -37,9 +37,9 @@ enum SHDegree: uint8_t
 
 enum BufferIndex: int32_t
 {
-    BufferIndexUniforms    = 0,
-    BufferIndexChunks      = 1,
-    BufferIndexSplatIndex  = 2,
+    BufferIndexUniforms      = 0,
+    BufferIndexChunks        = 1,
+    BufferIndexSplatIndex    = 2,
 };
 
 typedef struct
