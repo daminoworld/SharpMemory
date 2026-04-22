@@ -150,6 +150,12 @@ public final class SplatRenderer: @unchecked Sendable {
         set { sorter.onSortComplete = newValue }
     }
 
+    /// Maximum splats to render per frame. Defaults to .max (unlimited).
+    public var maxRenderCount: Int {
+        get { sorter.maxRenderCount }
+        set { sorter.maxRenderCount = newValue }
+    }
+
     private let library: MTLLibrary
 
     // MARK: - Chunk Storage

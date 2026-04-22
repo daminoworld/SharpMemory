@@ -159,7 +159,8 @@ class SplatSorter: @unchecked Sendable {
 
     /// Maximum splats to render per frame. When visible splats exceed this,
     /// the sorter keeps only the top-N by visual importance (opacity / distance²).
-    var maxRenderCount: Int = .max
+    var maxRenderCount: Int = 1_000_000
+
 
     // MARK: - Initialization
 
@@ -764,16 +765,18 @@ class SplatSorter: @unchecked Sendable {
 
         // Phase 1.5: Importance capping using C++ nth_element — O(n) partition.
         // Selects top maxRenderCount by importance without full sort.
+        // Snapshot maxRenderCount once to avoid race with render thread changing it mid-sort.
+        let capCount = maxRenderCount
         var renderCount = visibleCount
-        if visibleCount > maxRenderCount {
+        if visibleCount > capCount {
             // nth_element partitions so that keys[k] is what would be at position k in sorted order.
             // We want the LARGEST importance values. Since packImportanceKey puts higher importance
-            // at higher UInt64 values, ascending nth_element at position (n - maxRenderCount)
-            // puts the top maxRenderCount values at indices [n-maxRenderCount ..< n].
-            let pivotIndex = visibleCount - maxRenderCount
+            // at higher UInt64 values, ascending nth_element at position (n - capCount)
+            // puts the top capCount values at indices [n-capCount ..< n].
+            let pivotIndex = visibleCount - capCount
             sb_nth_element_u64(importanceKeys, visibleCount, pivotIndex)
-            // The top maxRenderCount are now in importanceKeys[pivotIndex..<visibleCount].
-            renderCount = maxRenderCount
+            // The top capCount are now in importanceKeys[pivotIndex..<visibleCount].
+            renderCount = capCount
 
             // Gather depth keys for selected splats into temp buffer to avoid aliasing
             // (depthKeys[i] and depthKeys[flatIdx] may overlap).
