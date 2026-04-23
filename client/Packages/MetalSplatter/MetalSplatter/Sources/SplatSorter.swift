@@ -159,7 +159,7 @@ class SplatSorter: @unchecked Sendable {
 
     /// Maximum splats to render per frame. When visible splats exceed this,
     /// the sorter keeps only the top-N by visual importance (opacity / distance²).
-    var maxRenderCount: Int = 1_000_000
+    var maxRenderCount: Int = 850_000
 
 
     // MARK: - Initialization
@@ -717,7 +717,10 @@ class SplatSorter: @unchecked Sendable {
 
                 let distSq = (position - cameraPose.position).lengthSquared
                 let depth = sortByDistance ? distSq : dot(position, cameraPose.forward)
-                let importance = Float(splat.colorSH0.a) / max(distSq, 0.01)
+                // Screen-space importance: opacity × projected_size²
+                // covTrace ≈ s_x² + s_y² + s_z² (size²), so covTrace/distSq ≈ projected_size²
+                let covTrace = Float(splat.covA.x) + Float(splat.covB.x) + Float(splat.covB.z)
+                let importance = Float(splat.colorSH0.a) * covTrace / max(distSq, 0.01)
 
                 // Store mapping for later index buffer write
                 chunkIndices[visibleCount] = chunk.chunkIndex
@@ -742,7 +745,8 @@ class SplatSorter: @unchecked Sendable {
                     let position = splat.position.simd
                     let distSq = (position - cameraPose.position).lengthSquared
                     let depth = sortByDistance ? distSq : dot(position, cameraPose.forward)
-                    let importance = Float(splat.colorSH0.a) / max(distSq, 0.01)
+                    let covTrace = Float(splat.covA.x) + Float(splat.covB.x) + Float(splat.covB.z)
+                    let importance = Float(splat.colorSH0.a) * covTrace / max(distSq, 0.01)
 
                     chunkIndices[visibleCount] = chunk.chunkIndex
                     splatIndices[visibleCount] = UInt32(i)
