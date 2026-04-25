@@ -25,7 +25,7 @@ class PhotoProcessingViewModel {
 
     init(networkService: NetworkService? = nil, cacheManager: CacheManager? = nil) {
         self.networkService = networkService ?? NetworkServiceImpl()
-        self.cacheManager = cacheManager ?? CacheManager()
+        self.cacheManager = cacheManager ?? CacheManager.shared
     }
 
     /// Process a selected photo

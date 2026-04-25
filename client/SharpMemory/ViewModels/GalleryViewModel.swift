@@ -25,7 +25,7 @@ class GalleryViewModel {
     private let cacheManager: CacheManager
 
     init(cacheManager: CacheManager? = nil) {
-        self.cacheManager = cacheManager ?? CacheManager()
+        self.cacheManager = cacheManager ?? CacheManager.shared
     }
 
     /// Load all cached models

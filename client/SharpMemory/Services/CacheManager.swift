@@ -9,6 +9,8 @@ import Foundation
 
 /// Cache manager for storing and retrieving PLY files
 actor CacheManager {
+    static let shared = CacheManager()
+
     private let cacheDirectory: URL
     private let thumbnailsDirectory: URL
     private let metadataFile: URL

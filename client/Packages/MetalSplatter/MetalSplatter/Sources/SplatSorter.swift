@@ -159,7 +159,7 @@ class SplatSorter: @unchecked Sendable {
 
     /// Maximum splats to render per frame. When visible splats exceed this,
     /// the sorter keeps only the top-N by visual importance (opacity / distance²).
-    var maxRenderCount: Int = 850_000
+    var maxRenderCount: Int = 800_000
 
 
     // MARK: - Initialization
