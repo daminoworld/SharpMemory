@@ -1,8 +1,12 @@
+
+
+
 # SharpMemory
 
-> Apple Vision Pro에서 사진 한 장을 몰입형 3D 공간으로 만드는 R&D 프로젝트
+> Apple Vision Pro에서 사진 한 장으로 기억속 공간을 몰입형 3D 공간으로 만드는 R&D 프로젝트
 
-[데모 GIF 또는 핵심 스크린샷]
+<img width="759" height="418" alt="image 125" src="https://github.com/user-attachments/assets/2a770a19-d2d8-4ace-8578-440095004506" />
+
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)]()
 [![Platform](https://img.shields.io/badge/platform-visionOS%202%2B-lightgrey.svg)]()
@@ -34,7 +38,8 @@ Apple Research가 2025년 12월 공개한 [SHARP](https://arxiv.org/abs/2512.106
 
 ## Demo
 
-[데모 영상 또는 GIF]
+https://github.com/user-attachments/assets/e13cfa60-425f-484f-86fb-8a6b509488fb
+
 
 - 사진 선택 → 변환 진행 → 몰입형 공간 배치 → 핸드 제스처 조작
 
