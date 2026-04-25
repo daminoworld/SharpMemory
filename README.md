@@ -28,6 +28,7 @@ Apple Research가 2025년 12월 공개한 [SHARP](https://arxiv.org/abs/2512.106
   - [떨림 디버깅](#118m-gaussian-splats-렌더링-떨림-디버깅)
   - [동시 적용한 최적화](#동시-적용한-최적화)
   - [측정 결과](#측정-결과-instruments-metal-system-trace)
+- [Roadmap](#roadmap)
 - [Architecture](#architecture)
 - [Tech Stack](#tech-stack)
 - [References](#references)
@@ -78,7 +79,7 @@ https://github.com/user-attachments/assets/e13cfa60-425f-484f-86fb-8a6b509488fb
 **진단**:
 - 화면 녹화로 떨림이 잡히지 않음 → 렌더링된 프레임 자체는 정상
 - → Compositor의 **Reprojection** 단계에서 발생하는 아티팩트로 판단
-- 프레임 예산 11.11ms (90fps) 대비 GPU 처리 시간 55~91ms로 **5~9배 초과**
+- 프레임 예산 11.11ms (90fps) 대비 프레임 처리 시간 55~91ms로 **5~9배 초과**
 
 visionOS는 앱 렌더 시점과 디스플레이 시점 사이의 머리 움직임을 보정하기 위해 depth 버퍼 기반으로 픽셀 위치를 조정(Reprojection). GPU가 렌더링에 너무 오래 걸리면 오래된 depth가 reprojection에 사용되어 보정이 부정확해지고, 이것이 떨림으로 나타남.
 
@@ -218,9 +219,9 @@ Vertex와 Fragment 복합 병목. 어느 한쪽만 최적화해서는 정면 전
 
 ---
 
-### 미해결 영역
+## Roadmap
 
-정면 전체 시야(1.18M, 0% culled)에서 일부 떨림 잔존. Vertex/Fragment 복합 병목 분석 및 추가 최적화를 진행 중.
+- [ ] RunPod 등 클라우드 GPU 서버 연동 (현재 Mac 로컬 MPS → NVIDIA CUDA로 추론 속도 개선)
 
 ---
 
@@ -245,7 +246,7 @@ graph LR
 | Layer | Technologies |
 |-------|-------------|
 | **Client** | Swift 6, visionOS 2+, Metal, MetalSplatter, ARKit, CompositorServices, SwiftUI |
-| **Server** | Python, FastAPI, PyTorch, CUDA |
+| **Server** | Python, FastAPI, PyTorch, MPS (Apple Silicon) |
 | **ML Model** | [SHARP](https://arxiv.org/abs/2512.10685) (Apple Research) — single-image to 3D Gaussian Splatting |
 
 ---
@@ -265,7 +266,7 @@ graph LR
 ### Prerequisites
 
 - **Client**: Xcode 16+, visionOS 2+ SDK, Apple Vision Pro (or Simulator)
-- **Server**: Python 3.11+, CUDA GPU recommended (CPU/MPS also supported)
+- **Server**: Python 3.11+, Apple Silicon Mac (MPS) or NVIDIA GPU (CUDA)
 - **ML Model**: [ml-sharp](https://github.com/apple/ml-sharp) cloned locally
 
 ### Server Setup
