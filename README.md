@@ -13,7 +13,7 @@
 
 Apple Research가 2025년 12월 공개한 [SHARP](https://arxiv.org/abs/2512.10685) 모델로 
 단일 이미지를 1.18M개의 3D Gaussian Splats로 변환하고, Vision Pro에서 
-몰입형 공간으로 렌더링·인터랙션할 수 있는 visionOS 앱입니다.
+몰입형 공간으로 렌더링/인터랙션할 수 있는 visionOS 앱입니다.
 
 > ⚠️ 개인 R&D 프로젝트입니다. visionOS에서의 single-image 3DGS 통합과 
 > 1.18M Splats 환경의 GPU 렌더링 안정화를 탐구하는 과정의 결과물입니다.
@@ -48,7 +48,7 @@ https://github.com/user-attachments/assets/e13cfa60-425f-484f-86fb-8a6b509488fb
 
 ## Project Scope
 
-이 프로젝트에서 직접 개발·통합한 영역:
+이 프로젝트에서 개발,통합한 영역:
 
 - **visionOS 클라이언트 앱**: Gallery UI, 변환 진행률 표시(SSE), MetalSplatter 통합, Hand Gesture
 - **FastAPI 추론 서버**: SHARP 모델 wrapper, 비동기 작업 큐, 진행률 스트리밍
@@ -79,9 +79,10 @@ https://github.com/user-attachments/assets/e13cfa60-425f-484f-86fb-8a6b509488fb
 **진단**:
 - 화면 녹화로 떨림이 잡히지 않음 → 렌더링된 프레임 자체는 정상
 - → Compositor의 **Reprojection** 단계에서 발생하는 아티팩트로 판단
-- 프레임 예산 11.11ms (90fps) 대비 프레임 처리 시간 55~91ms로 **5~9배 초과**
+- 프레임 예산 11.11ms (90fps) 대비 프레임 처리 시간 55 ~ 91ms로 **5~9배 초과**
 
-visionOS는 앱 렌더 시점과 디스플레이 시점 사이의 머리 움직임을 보정하기 위해 depth 버퍼 기반으로 픽셀 위치를 조정(Reprojection). GPU가 렌더링에 너무 오래 걸리면 오래된 depth가 reprojection에 사용되어 보정이 부정확해지고, 이것이 떨림으로 나타남.
+visionOS는 앱 렌더 시점과 디스플레이 시점 사이의 머리 움직임을 보정하기 위해 depth 버퍼 기반으로 픽셀 위치를 조정(Reprojection). 
+GPU가 렌더링에 너무 오래 걸리면 오래된 depth가 reprojection에 사용되어 보정이 부정확해지고, 이것이 떨림으로 나타남.
 
 ---
 
@@ -90,9 +91,9 @@ visionOS는 앱 렌더 시점과 디스플레이 시점 사이의 머리 움직�
 MetalSplatter 라이브러리의 내부 설정과 SampleApp을 비교하며 파라미터 차이를 추적.
 
 비교한 항목:
-- `highQualityDepth`: true/false 전환 → 둘 다 떨림
-- `sortTimeout`: 0.0/0.1 등 변경 → 효과 없음
-- `encodePresent` 호출 조건 변경 → 효과 없음
+- `highQualityDepth` (depth 버퍼 정밀도): true/false 전환 → 둘 다 떨림
+- `sortTimeout` (정렬 완료 대기 시간): 0.0/0.1 등 변경 → 효과 없음
+- `encodePresent` (프레임 제출 조건): 렌더 스킵 시에도 제출하도록 변경 → 효과 없음
 
 다른 환경 변수도 배제:
 - SampleApp 로컬 빌드도 동일하게 떨림 → 라이브러리 코드 차이 아님
@@ -113,7 +114,7 @@ MetalSplatter 라이브러리의 내부 설정과 SampleApp을 비교하며 파�
 
 핵심 발견: 떨림의 근본 원인은 *"GPU 렌더링 처리 시간이 프레임 예산을 초과하는 것"* 이며, Splat 수 감축이 해결책. 그러나 *"무엇을 기준으로 제거할지"* 가 새로운 문제.
 
-**왜 Scale Pruning이 디테일을 잃었나**: 글자/텍스트를 구성하는 splat은 크기가 작고 불투명도가 높은 특성이 있는데, 순수 볼륨 기준 pruning에서 가장 먼저 제거되는 대상이었음.
+**왜 Scale Pruning이 디테일을 잃었나**: 텍스트를 구성하는 splat은 크기가 작고 불투명도가 높은 특성이 있는데, 순수 볼륨 기준 pruning에서 가장 먼저 제거되는 대상이었음.
 
 **왜 `opacity / distance²`가 배경을 잃었나**: Inverse-square law(1/r²)는 거리 제곱에 반비례하므로, 10m 거리의 splat은 1m 거리의 splat보다 importance가 100배 낮게 계산됨. 결과적으로 가까운 splat이 예산을 독점하여 먼 배경 splat이 완전히 밀려남.
 
@@ -131,7 +132,7 @@ MetalSplatter 라이브러리의 내부 설정과 SampleApp을 비교하며 파�
 
 **수학적 근거**: 3D 공간의 splat이 화면(2D)에 투영될 때 차지하는 면적은 원근 효과(perspective projection)에 의해 `size² / distance²`에 비례. 거리가 2배 멀어지면 화면 면적은 1/4로 감소.
 
-**Covariance trace로 size² 근사**: 3D Gaussian Splatting에서 각 splat의 모양은 3D covariance 행렬로 인코딩되어 있음. 원래의 scale 값은 covariance에 합쳐져 저장되므로 직접 접근 불가. 대신 trace(대각합) = s_x² + s_y² + s_z²로 size²의 합을 얻을 수 있음.
+**Covariance trace로 size² 근사**: 3D Gaussian Splatting에서 각 splat의 모양은 3D covariance 행렬로 인코딩되어 있음. 원래의 scale 값은 covariance에 합쳐져 저장되므로 대신 trace(대각합) = s_x² + s_y² + s_z²로 size²의 합을 얻을 수 있음.
 
 ```swift
 let covTrace = Float(splat.covA.x) + Float(splat.covB.x) + Float(splat.covB.z)
